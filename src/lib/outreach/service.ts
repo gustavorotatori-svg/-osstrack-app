@@ -70,12 +70,13 @@ export async function outreachStatus() {
   const accepted = records.filter(r => !r.bounceReason?.startsWith("LOCAL_RESERVED") && !r.bounceReason?.startsWith("SMTP_UNCONFIRMED")).length
   return { day, goal: DAILY_GOAL, accepted, reservedOrAmbiguous: records.length - accepted, pending: (state?.leads || imported).filter(a => qualified(a) && !blocked.has(key(a.email))).length, lastRun: lastRun?.enviadoEm || null, lastResult: lastRun?.dados || null, lastMonitor: report?.enviadoEm || null, lastError: state?.lastError || null, running: !!state?.lease && state.lease.until > Date.now(), enabled: process.env.OUTREACH_ENABLED === "true", senderConfigured: (process.env.OUTREACH_SMTP_USER || process.env.SMTP_USER) === "passador@osstrack.com" && !!(process.env.OUTREACH_SMTP_PASS || process.env.SMTP_PASS) }
 }
-export async function runOutreach(mode: "send" | "discover") {
+export async function runOutreach(mode: "send" | "discover", batchSize = DAILY_GOAL) {
   if (process.env.OUTREACH_ENABLED !== "true" || process.env.VERCEL_ENV && process.env.VERCEL_ENV !== "production") return { disabled: true }
   const state = await acquire()
   if (!state) return { busy: true }
   const begin = Date.now(); const receipts: { email: string; status: string; messageId?: string }[] = []
-  const result = { mode, day: brasiliaDay().day, searched: 0, discovered: 0, accepted: 0, errors: [] as string[], receipts }
+  const result = { mode, day: brasiliaDay().day, searched: 0, discovered: 0, filtered: 0, accepted: 0, errors: [] as string[], receipts }
+  let batchReservations = 0
   let smtp: ReturnType<typeof transport> | undefined
   let stage = "qualification"
   try {
@@ -86,7 +87,7 @@ export async function runOutreach(mode: "send" | "discover") {
       stage = "discovery"
       const merge = async (found: Prospect[], cursor: number) => {
         state.cursor = cursor
-        for (const candidate of found) {
+        for (const candidate of found.filter(a => qualified(a) && !blocked.has(key(a.email)) && !blocked.has(academyKey(a)))) {
           const existing = state.leads.findIndex(a => key(a.email) === key(candidate.email))
           if (existing < 0) state.leads.push(candidate)
           else if (!state.leads[existing].disabledReason) state.leads[existing] = candidate
@@ -94,13 +95,15 @@ export async function runOutreach(mode: "send" | "discover") {
         await save(state)
       }
       const research = await discover(state.cursor, blocked, mode === "discover" ? 210000 : 150000, merge)
-      result.searched = research.searched; result.discovered = research.found.length; result.errors.push(...research.errors)
-      await merge(research.found, research.cursor)
+      const qualifiedFound = research.found.filter(a => qualified(a) && !blocked.has(key(a.email)) && !blocked.has(academyKey(a)))
+      result.searched = research.searched; result.discovered = qualifiedFound.length; result.filtered = research.found.length - qualifiedFound.length; result.errors.push(...research.errors)
+      await merge(qualifiedFound, research.cursor)
     }
     if (mode === "send") {
       stage = "smtp"
       smtp = transport(); await smtp.verify()
       for (const academy of pending()) {
+        if (batchReservations >= Math.min(DAILY_GOAL, Math.max(1, Math.floor(batchSize)))) break
         if (Date.now() - begin > 245000) { result.errors.push("time_budget_recovery_scheduled"); break }
         const email = key(academy.email)
         // pending() is a snapshot; skip a second email for the same academy
@@ -118,6 +121,7 @@ export async function runOutreach(mode: "send" | "discover") {
         }, { timeout: 15000 })
         if (reservation && "full" in reservation) break
         if (!reservation) { blocked.add(email); continue }
+        batchReservations++
         const receipt = { email, status: "reserved", messageId: undefined as string | undefined }; receipts.push(receipt)
         // Reservation is durable before SMTP; a crash cannot resend the same recipient.
         try {

@@ -6,18 +6,24 @@ Projeto `osstrack-app`, domínio `osstrack.com.br`. Não depende do Codex, do Op
 
 | Etapa | Brasília | Endpoint protegido |
 | --- | --- | --- |
-| Pesquisa e abastecimento | 07h | `/api/cron/outreach/discover` |
-| Envio até completar 25 aceitos no dia | 11h | `/api/cron/outreach` |
-| Pesquisa complementar e recuperação do lote | 15h | `/api/cron/outreach/recovery` |
+| Pesquisa e abastecimento — primeira rodada | 07h | `/api/cron/outreach/discover` |
+| Pesquisa e abastecimento — rodada complementar | 13h | `/api/cron/outreach/discover/afternoon` |
+| Primeiro lote de até 10 reservas | 11h | `/api/cron/outreach` |
+| Segundo lote de até 10 reservas | 15h | `/api/cron/outreach/recovery` |
+| Terceiro lote de até 10 reservas, limitado ao saldo da meta de 25 | 17h | `/api/cron/outreach/batch` |
 | Conferência e relatório ao responsável | 19h | `/api/cron/outreach/monitor` |
 
 O plano Hobby pode executar cada job dentro da hora agendada. Cada job tem frequência diária e duração máxima de 300 segundos. Uma lease persistente de cinco minutos impede execuções simultâneas. Uma reserva de destinatário antes do SMTP impede repetição após crash; resultados ambíguos nunca são reenviados automaticamente.
+
+Cada worker de envio reserva no máximo dez destinatários por execução. O limite diário continua em 25 aceites SMTP; o terceiro worker completa apenas o saldo, normalmente até cinco. Os horários são UTC no `vercel.json` e estão mostrados acima em Brasília.
+
+Cada rodada de descoberta busca até 112 cidades e revisita até 16 sites próprios, respeitando o limite de tempo do worker e o cursor persistente. A segunda rodada usa a mesma trava e deduplicação; não inicia envios.
 
 ## Estado e critérios
 
 - A fila e o cursor de pesquisa ficam em `RelatorioEnvio`, registro `outreach-state-v1`. Recibos individuais: tipo `outreach-receipt`; execuções: `outreach-run`; relatórios: `outreach-monitor`.
 - Usa tabelas existentes. Não exige migração, seed, contas de teste ou alterações em alunos.
-- Consulta população atual pela API oficial IBGE, cadastro público CBJJP e páginas próprias de escolas localizadas pela pesquisa pública. Pesquisa rotativa prioriza Norte/Nordeste e percorre outros estados autorizados. Fontes podem estar indisponíveis ou não produzir contatos qualificados; o relatório deve explicitar meta incompleta.
+- Consulta população atual pela API oficial IBGE, cadastro público CBJJP e páginas próprias de escolas localizadas pela pesquisa pública. Desde 21/11/2026, a rotação começa pelo interior do Sudeste, Sul e Centro-Oeste; depois percorre todas as UFs, inclusive Norte e Nordeste. Fontes podem estar indisponíveis ou não produzir contatos qualificados; o relatório deve explicitar meta incompleta.
 - Quando a API IBGE não responde, usa a cópia auditada dos dados anuais oficiais, obtida em 31/10/2026 e incluída no servidor. O fallback identifica sua origem, expira após 366 dias, exige ano atual/anterior e exclui cidades a partir de 450 mil para preservar margem ao limite de 500 mil. A validade dos dados deve ser renovada com uma consulta oficial bem-sucedida; o sistema não inventa população durante falhas.
 - Contatos precisam de fonte pública, município/UF identificados, cidade abaixo de 500 mil habitantes e MX. Grandes redes são excluídas. O porte real em alunos e a independência de todas as escolas não são certificados pelas fontes: marca/operação local são inferências, documentadas na qualificação.
 - Meta diária: 25 aceites SMTP, contando apenas destinatários inéditos e qualificados; os workers completam o restante do dia sem ultrapassar a meta. Sem emails inventados, compra de listas, créditos de enriquecimento ou contratação de serviços novos. Fonte ou evidência insuficiente não justifica relaxar filtros para alcançar a meta.
@@ -49,6 +55,18 @@ node --env-file=.env --env-file=.env.outreach.local scripts/outreach-service.cjs
 ```
 
 O endpoint `/api/cron/outreach?mode=status` oferece o mesmo status e exige o segredo. Nunca use o endpoint de envio como teste de saúde. `OUTREACH_ENABLED=false` em novo deploy desabilita os workers. Não limpar reservas, recibos ou enviados para tentar novamente um resultado ambíguo.
+
+## Deploy e confirmação de e-mail — 20/11/2026
+- O deploy de produção `dpl_7rvMUupv8LsTLgShCnubVdzDAdZP` (CLI, snapshot isolado sobre `9d9c5e5`) corrigiu uma falha de cadastro: indisponibilidade SMTP já não marca usuário como verificado. Cadastro agora sempre exige confirmação e a tela permite reenviar por e-mail/senha, com resposta genérica, limite por IP/endereço e HTML escapado.
+- O mesmo deploy registrou o worker protegido `/api/cron/outreach/batch` às 20h UTC (17h Brasília), com limite de 10 reservas por chamada. Cron Vercel confirmou os 15 jobs, incluindo os três horários de envio.
+- Validação depois da promoção: `https://osstrack.com.br/api/health` HTTP 200, banco `ok`; sem autenticação, `/api/cron/outreach/batch`, `/api/academia/alunos` e `/api/cron/outreach?mode=status` respondem HTTP 401.
+- Status protegido da prospecção em 20/11: 25/25 aceites SMTP, 0 reservas ambíguas, 0 pendentes, worker sem execução ativa; campanha enabled e remetente configurado. Aceite SMTP não prova entrega.
+- Testes direcionados: 6 passaram; `npx tsc --noEmit` passou. O build Vercel compilou e tipou todo o app. A checagem local pelo Turbopack/webpack falhou por restrição ao criar subprocessos/diretórios; o build remoto Vercel passou.
+- Limitação ainda identificada: CSP de produção conserva `unsafe-inline`; endurecimento da CSP requer trabalho separado e validação de compatibilidade.
+
+## Prioridade regional atual — 21/11/2026
+- A busca começa pelo interior do Sudeste, Sul e Centro-Oeste; depois visita todas as UFs. Norte e Nordeste seguem elegíveis, com menor prioridade inicial.
+- Publicado em `dpl_FTxNAq9PWYPfEFPkCmVhU4vXBCX6`. `/api/health` respondeu 200 com DB ok e `/api/cron/outreach/batch` respondeu 401 sem segredo.
 
 O relatório diário usa `REPORT_TO`, com o mesmo destinatário de relatório já definido no projeto quando a variável não existe. Se o SMTP estiver indisponível, o envio do alerta também pode falhar; consultar os logs Vercel e os registros persistentes. O monitor do chat pode atuar como conferência secundária, mas não é o executor da campanha.
 

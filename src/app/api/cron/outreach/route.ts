@@ -13,6 +13,6 @@ export async function GET(request: Request) {
       try { const data = await cities(); return NextResponse.json({ ibge: data[0]?.evidence || "live", eligibleCities: data.length, populationYear: data[0]?.year }) }
       catch (error) { const e = error as Error & { code?: string }; return NextResponse.json({ ibge: "failed", name: e.name, code: e.code, detail: e.message.slice(0, 200) }, { status: 502 }) }
     }
-    return NextResponse.json(await runOutreach("send"))
+    return NextResponse.json(await runOutreach("send", 10))
   } catch { return NextResponse.json({ error: "outreach_run_failed; inspect durable run log" }, { status: 500 }) }
 }
