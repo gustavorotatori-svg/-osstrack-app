@@ -7,10 +7,14 @@ import snapshot from "./ibge-snapshot.json"
 
 const POPULATION_URL = "https://servicodados.ibge.gov.br/api/v3/agregados/6579/periodos/-1/variaveis/9324?localidades=N6[all]"
 const REGISTRY = "https://www.cbjjp.com/school-registered-2023"
-const trustedProviders = new Set(["servicodados.ibge.gov.br", "dns.google", "www.cbjjp.com", "www.bing.com", "forum.bjjforum.com.br", "www.bjj.international"])
+const FBJJMMA_ACADEMIES = "https://fbjjmma.com.br/filiacao/academias"
+const FBJJMMA_PROJECTS = "https://fbjjmma.com.br/filiacao/projetos-sociais"
+const trustedProviders = new Set(["servicodados.ibge.gov.br", "dns.google", "www.cbjjp.com", "www.bing.com", "forum.bjjforum.com.br", "www.bjj.international", "fbjjmma.com.br"])
 export interface City { name: string; uf: string; population: number; code: string; year: number; evidence?: "live" | "verified_snapshot" }
 interface PopulationSeries { localidade: { id: string; nome: string }; serie: Record<string, string> }
-const priority = ["PA", "MA", "RN", "PB", "CE", "PE", "AL", "PI", "SE", "BA", "AM", "AC", "RO", "RR", "AP", "TO", "ES"]
+// Prospecção concentrada em Minas Gerais conforme orientação do responsável.
+// Manter o recorte até nova orientação explícita; não fazer fallback silencioso.
+const FOCUS_UF = "MG"
 export function publicAddress(ip: string): boolean {
   if (ip.startsWith("64:ff9b::")) {
     const parts = ip.slice(9).split(":").map(s => parseInt(s, 16))
@@ -79,8 +83,8 @@ export async function cities(): Promise<City[]> {
     // the queue. Near-threshold cities require a successful live verification.
     values = snapshot.cities.filter(c => c.population < 450000).map(c => ({ ...c, evidence: "verified_snapshot" as const }))
   }
-  return values.filter(c => c.uf && c.population > 0 && c.population < 500000 && c.year >= new Date().getUTCFullYear() - 1)
-    .sort((a, b) => (priority.indexOf(a.uf) < 0 ? 99 : priority.indexOf(a.uf)) - (priority.indexOf(b.uf) < 0 ? 99 : priority.indexOf(b.uf)) || b.population - a.population)
+  return values.filter(c => c.uf === FOCUS_UF && c.population > 0 && c.population < 500000 && c.year >= new Date().getUTCFullYear() - 1)
+    .sort((a, b) => b.population - a.population)
 }
 export function populationSource(c: City) { return `https://www.ibge.gov.br/cidades-e-estados/${c.uf.toLowerCase()}/${normalize(c.name).replace(/ /g, "-")}.html` }
 const emails = (text: string) => [...new Set((text.replace(/[\u200b-\u200d\ufeff]/g, "").match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))]
@@ -101,6 +105,52 @@ export function registryProspects(html: string, municipalities: City[]): Prospec
     if (matches.length !== 1 || contact.length !== 1) continue
     const c = matches[0]
     out.push({ nome, email: contact[0], cidade: c.name, estado: c.uf, populacao: c.population, populationSource: populationSource(c), source: REGISTRY, checkedAt: new Date().toISOString().slice(0, 10), independent: true, qualification: "Escola de marca própria e contato comercial no registro público CBJJP. Município e UF correspondem univocamente ao IBGE atual. Independência inferida da marca local; grandes redes excluídas. Fonte não certifica número de alunos." })
+  }
+  return out
+}
+export function fbjjmmaProspects(html: string, municipalities: City[]): Prospect[] {
+  const $ = load(html); const rows: Array<{ nome: string; email: string; address: string }> = []
+  $("tr").each((_, row) => {
+    const cells = $(row).find("th,td").map((__, cell) => $(cell).text().replace(/\s+/g, " ").trim()).get()
+    if (cells.length < 5) return
+    const [nome, , rawEmail, , address] = cells
+    const email = emails(rawEmail)[0]
+    if (!nome || !email || !address || excludedBrand.test(normalize(nome)) || /teste|projeto|social/i.test(nome)) return
+    rows.push({ nome, email, address })
+  })
+  const counts = new Map<string, number>()
+  for (const row of rows) counts.set(row.email, (counts.get(row.email) || 0) + 1)
+  const seen = new Set<string>(); const out: Prospect[] = []
+  for (const row of rows) {
+    if (counts.get(row.email) !== 1 || seen.has(row.email)) continue
+    const address = normalize(row.address)
+    const matches = municipalities.filter(c => new RegExp(`\\b${normalize(c.name)}\\b`).test(address) && new RegExp(`\\b${c.uf.toLowerCase()}\\b`).test(address))
+    if (matches.length !== 1) continue
+    const c = matches[0]; seen.add(row.email)
+    out.push({ nome: row.nome, email: row.email, cidade: c.name, estado: c.uf, populacao: c.population, populationSource: populationSource(c), source: FBJJMMA_ACADEMIES, checkedAt: new Date().toISOString().slice(0, 10), independent: true, qualification: "Academia local com email comercial publicado na lista oficial de filiadas da FBJJMMA. Cidade/UF correspondem ao IBGE; afiliação esportiva não indica franquia. Porte em alunos não informado.", personalization: `a academia ${row.nome} consta na lista pública de filiadas da FBJJMMA em ${c.name}`, personalizedQuestion: "Como vocês organizam hoje a frequência dos alunos nas turmas?", personalizationSource: FBJJMMA_ACADEMIES })
+  }
+  return out
+}
+export function fbjjmmaProjectProspects(html: string, municipalities: City[]): Prospect[] {
+  const $ = load(html); const rows: Array<{ nome: string; email: string; address: string; participants: number }> = []
+  $("tr").each((_, row) => {
+    const cells = $(row).find("th,td").map((__, cell) => $(cell).text().replace(/\s+/g, " ").trim()).get()
+    if (cells.length < 6) return
+    const [nome, , rawParticipants, , rawEmail, address] = cells
+    const email = emails(rawEmail)[0]; const participants = Number(rawParticipants.replace(/[^0-9]/g, ""))
+    if (!nome || !email || !address || !participants || participants > 500 || excludedBrand.test(normalize(nome)) || /teste|dream art|projeto alliance/i.test(nome)) return
+    rows.push({ nome, email, address, participants })
+  })
+  const counts = new Map<string, number>()
+  for (const row of rows) counts.set(row.email, (counts.get(row.email) || 0) + 1)
+  const seen = new Set<string>(); const out: Prospect[] = []
+  for (const row of rows) {
+    if (counts.get(row.email) !== 1 || seen.has(row.email)) continue
+    const address = normalize(row.address)
+    const matches = municipalities.filter(c => new RegExp(`\\b${normalize(c.name)}\\b`).test(address) && new RegExp(`\\b${c.uf.toLowerCase()}\\b`).test(address))
+    if (matches.length !== 1) continue
+    const c = matches[0]; seen.add(row.email)
+    out.push({ nome: row.nome, email: row.email, cidade: c.name, estado: c.uf, populacao: c.population, populationSource: populationSource(c), source: FBJJMMA_PROJECTS, checkedAt: new Date().toISOString().slice(0, 10), independent: true, qualification: `Projeto social de Jiu-Jitsu com contato publicado na lista oficial da FBJJMMA; a fonte informa ${row.participants} atendidos. Cidade/UF correspondem ao IBGE.`, personalization: `o projeto ${row.nome} aparece na lista pública de iniciativas filiadas à FBJJMMA`, personalizedQuestion: "Como vocês acompanham hoje a frequência e a evolução dos alunos do projeto?", personalizationSource: FBJJMMA_PROJECTS })
   }
   return out
 }
@@ -251,6 +301,8 @@ export async function discover(cursor: number, blocked: Set<string>, budgetMs = 
   const started = Date.now(); const municipality = await cities(); const found: Prospect[] = []; const errors: string[] = []
   if (municipality[0]?.evidence === "verified_snapshot") errors.push("ibge_live_unavailable_using_verified_snapshot")
   try { found.push(...registryProspects(await fetchPublic(REGISTRY), municipality).filter(p => !blocked.has(p.email))) } catch { errors.push("registry_unavailable") }
+  try { found.push(...fbjjmmaProspects(await fetchPublic(FBJJMMA_ACADEMIES), municipality).filter(p => !blocked.has(p.email) && !found.some(x => x.email === p.email || normalize(x.nome) === normalize(p.nome) && normalize(x.cidade) === normalize(p.cidade)))) } catch { errors.push("fbjjmma_academies_unavailable") }
+  try { found.push(...fbjjmmaProjectProspects(await fetchPublic(FBJJMMA_PROJECTS), municipality).filter(p => !blocked.has(p.email) && !found.some(x => x.email === p.email || normalize(x.nome) === normalize(p.nome) && normalize(x.cidade) === normalize(p.cidade)))) } catch { errors.push("fbjjmma_projects_unavailable") }
   await progress?.(found, cursor)
   let searched = 0; const targets = municipality.filter(c => c.population >= 20000)
   let certifiedCities: City[] = []; let certifiedWebsites: string[] = []
@@ -264,7 +316,7 @@ export async function discover(cursor: number, blocked: Set<string>, budgetMs = 
   seeds = [...new Set([...certifiedWebsites, ...seeds])]
   // Rotate over current first-party websites, confirming all facts again on every visit.
   let inspected = 0
-  while (inspected < Math.min(8, seeds.length) && Date.now() - started < budgetMs * 0.4) {
+  while (inspected < Math.min(16, seeds.length) && Date.now() - started < budgetMs * 0.4) {
     const url = seeds[(cursor + inspected) % seeds.length]; inspected++
     try {
       const html = await fetchPublic(url); const $ = load(html); $("script,style,nav").remove(); $("br").replaceWith(" "); $("p,div,span,a,address,footer").append(" ")
@@ -278,17 +330,22 @@ export async function discover(cursor: number, blocked: Set<string>, budgetMs = 
     await progress?.(found, cursor + inspected)
   }
   cursor += inspected
-  while (searched < 96 && Date.now() - started < budgetMs && found.length < 100) {
+  while (searched < 112 && Date.now() - started < budgetMs && found.length < 100) {
     const index = searched++
     const c = index < certifiedCities.length ? certifiedCities[index] : targets[(cursor + index - certifiedCities.length) % targets.length]
     try {
       const query = `academia jiu jitsu "${c.name}" "${c.uf}" contato email -gracie -alliance -checkmat`
-      const html = await fetchPublic(`https://www.bing.com/search?format=rss&cc=br&setmkt=pt-BR&q=${encodeURIComponent(query)}`)
-      const $ = load(html, { xml: true })
-      const links = $("item").map((_, item) => $(item).find("link").first().text().trim()).get()
-        .filter(u => { try { return u.startsWith("https://") && !directories.test(new URL(u).hostname) } catch { return false } })
-        .slice(0, 6)
-      if (!$("item").length) errors.push(`search_no_results:${c.code}`)
+      let links: string[] = []
+      try {
+        const rss = load(await fetchPublic(`https://www.bing.com/search?format=rss&cc=br&setmkt=pt-BR&q=${encodeURIComponent(query)}`), { xml: true })
+        links = rss("item").map((_, item) => rss(item).find("link").first().text().trim()).get()
+      } catch { /* Fall back to the HTML results page below. */ }
+      if (!links.length) {
+        const page = load(await fetchPublic(`https://www.bing.com/search?cc=br&setmkt=pt-BR&q=${encodeURIComponent(query)}`))
+        links = page("li.b_algo h2 a").map((_, anchor) => page(anchor).attr("href") || "").get()
+      }
+      links = links.filter(u => { try { const result = new URL(u); return result.protocol === "https:" && !directories.test(result.hostname) } catch { return false } }).slice(0, 6)
+      if (!links.length) errors.push(`search_no_results:${c.code}`)
       for (const url of links) { if (Date.now() - started > budgetMs) break; try { const p = siteProspect(await fetchPublic(url), url, c); if (p && !blocked.has(p.email) && !found.some(x => x.email === p.email)) found.push(p) } catch { /* Offline sources remain unqualified. */ } }
     } catch (error) { errors.push(`search_failed:${c.code}:${error instanceof Error ? error.message : "unknown"}`) }
     await progress?.(found, (cursor + searched) % targets.length)
